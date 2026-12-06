@@ -7,6 +7,7 @@
  * `check.cells: expected a cell like "C2" or a range like "C2:C6", got "c2-c6"`.
  */
 import * as z from "zod";
+import { expandRange, parseRange, type RangeCoords } from "./addresses";
 
 const CELL = "[A-Z]{1,3}[1-9][0-9]{0,6}";
 const CELL_RE = new RegExp(`^${CELL}$`);
@@ -75,6 +76,21 @@ export const CaseSchema = z
   .record(CellAddressSchema, SheetCellSchema)
   .refine((data) => Object.keys(data).length > 0, { error: "a case must change at least one cell" });
 
+export const ExtraCheckSchema = z.strictObject({
+  /** Additional graded cell or range (alongside check.cells). */
+  cells: RangeAddressSchema,
+  /** English-format formula for the top-left cell of this range; filled across like Ctrl+D. */
+  solution: z.string().regex(/^=/, { error: 'must be a formula starting with "="' }),
+  /** Alternatives for this range: at least one must be satisfied by the learner's formula. */
+  mustUse: z.array(MustUseAlternativeSchema).optional(),
+  /** Relative tolerance override for this range. */
+  tolerance: z.number().nonnegative().optional(),
+  /** Decimal-rounding comparison override for this range. */
+  compareDecimals: z.number().int().min(0).max(15).nullable().optional(),
+  /** Typical wrong formulas for the first cell of this range (English format). */
+  mustFail: z.array(z.string().regex(/^=/, { error: 'must be a formula starting with "="' })).optional(),
+});
+
 export const CheckSchema = z.strictObject({
   /** The graded cell or range. */
   cells: RangeAddressSchema,
@@ -95,6 +111,8 @@ export const CheckSchema = z.strictObject({
   cases: z.array(CaseSchema).optional(),
   /** Typical wrong formulas for the first graded cell (English format); the checker asserts each fails. */
   mustFail: z.array(z.string().regex(/^=/, { error: 'must be a formula starting with "="' })).optional(),
+  /** Additional graded cell/range blocks on the same sheet, sharing `vary` and `cases`. */
+  extra: z.array(ExtraCheckSchema).optional(),
 });
 
 export const SourceSchema = z.enum(["ai-draft", "community-test", "expert"]);
@@ -165,7 +183,49 @@ export type SheetCell = z.infer<typeof SheetCellSchema>;
 export type MustUseAlternative = z.infer<typeof MustUseAlternativeSchema>;
 export type Case = z.infer<typeof CaseSchema>;
 export type Sheet = z.infer<typeof SheetSchema>;
+export type ExtraCheck = z.infer<typeof ExtraCheckSchema>;
 export type Check = z.infer<typeof CheckSchema>;
+
+/** One graded range and its own formula / constraints (primary `check` or an `extra` block). */
+export interface CheckBlock {
+  readonly cells: string;
+  readonly solution: string;
+  readonly mustUse?: MustUseAlternative[];
+  readonly tolerance?: number;
+  readonly compareDecimals?: number | null;
+  readonly mustFail?: string[];
+}
+
+/** All graded blocks of a task: primary `check` followed by any `check.extra` blocks. */
+export function checkBlocks(check: Check): CheckBlock[] {
+  const primary: CheckBlock = {
+    cells: check.cells,
+    solution: check.solution,
+    mustUse: check.mustUse,
+    tolerance: check.tolerance,
+    compareDecimals: check.compareDecimals,
+    mustFail: check.mustFail,
+  };
+  const extras: CheckBlock[] = (check.extra ?? []).map((b) => ({
+    cells: b.cells,
+    solution: b.solution,
+    mustUse: b.mustUse,
+    tolerance: b.tolerance ?? check.tolerance,
+    compareDecimals: b.compareDecimals !== undefined ? b.compareDecimals : check.compareDecimals,
+    mustFail: b.mustFail,
+  }));
+  return [primary, ...extras];
+}
+
+/** All graded ranges of a task, in block order. */
+export function gradedRangesOf(check: Check): RangeCoords[] {
+  return checkBlocks(check).map((b) => parseRange(b.cells));
+}
+
+/** All graded cell addresses of a task, in block reading order. */
+export function gradedCellsOf(check: Check): string[] {
+  return checkBlocks(check).flatMap((b) => expandRange(b.cells));
+}
 export type Lesson = z.infer<typeof LessonSchema>;
 export type Task = z.infer<typeof TaskSchema>;
 export type MockTest = z.infer<typeof MockTestSchema>;
@@ -185,6 +245,7 @@ const KNOWN_KEYS = [
     ...Object.keys(TaskSchema.shape),
     ...Object.keys(SheetSchema.shape),
     ...Object.keys(CheckSchema.shape),
+    ...Object.keys(ExtraCheckSchema.shape),
     ...Object.keys(VerifiedSchema.shape),
     ...Object.keys(DateCellSchema.shape),
     ...Object.keys(FactSchema.shape),

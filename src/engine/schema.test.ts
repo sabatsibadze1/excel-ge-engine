@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { parseFacts, parseLessonFile, parseLessonJson, tasksOf } from "./schema";
+import { checkBlocks, gradedCellsOf, gradedRangesOf, parseFacts, parseLessonFile, parseLessonJson, tasksOf } from "./schema";
 
 const lesson = {
   id: "payroll-gross-net",
@@ -58,6 +58,23 @@ describe("parseLessonFile", () => {
     const result = parseLessonFile(mock);
     expect(result.ok).toBe(true);
     if (result.ok) expect(tasksOf(result.value)).toHaveLength(1);
+  });
+
+  it("parses check.extra blocks and computes checkBlocks/gradedRangesOf/gradedCellsOf", () => {
+    const multi = {
+      ...lesson,
+      sheet: { ...lesson.sheet, editable: ["C2:C3"] },
+      check: {
+        ...lesson.check,
+        extra: [{ cells: "C3", solution: "=B2*0.2", mustUse: ["ROUND"] }],
+      },
+    };
+    const result = parseLessonFile(multi);
+    expect(result.ok).toBe(true);
+    if (!result.ok || result.value.kind !== "lesson") return;
+    expect(checkBlocks(result.value.check)).toHaveLength(2);
+    expect(gradedRangesOf(result.value.check)).toHaveLength(2);
+    expect(gradedCellsOf(result.value.check)).toEqual(["C2", "C3"]);
   });
 
   it("explains problems with paths and friendly messages", () => {

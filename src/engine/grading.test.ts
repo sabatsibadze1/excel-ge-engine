@@ -375,3 +375,121 @@ describe("valuesMatch", () => {
     expect(valuesMatch(na, 0)).toBe(false);
   });
 });
+
+describe("gradeTask: multi-block check.extra and cross-sheet protection", () => {
+  const statsTask: GradableTask = {
+    sheet: {
+      cells: [
+        ["სახელი", "ხელფასი", null, "მაჩვენებელი", "შედეგი"],
+        ["ნინო", 1800, null, "საშუალო", null],
+        ["გიორგი", 1500, null, "მინიმუმი", null],
+        ["მარიამი", 1200, null, "მაქსიმუმი", null],
+        ["ლევანი", 2400, null, "რაოდენობა", null],
+      ],
+      editable: ["E2:E5"],
+    },
+    check: {
+      cells: "E2",
+      solution: "=AVERAGE(B2:B5)",
+      vary: ["B2:B5"],
+      mustUse: ["AVERAGE"],
+      cases: [{ B3: null, B4: 900 }],
+      extra: [
+        { cells: "E3", solution: "=MIN(B2:B5)", mustUse: ["MIN"] },
+        { cells: "E4", solution: "=MAX(B2:B5)", mustUse: ["MAX"] },
+        { cells: "E5", solution: "=COUNT(B2:B5)", mustUse: ["COUNT"] },
+      ],
+    },
+  };
+
+  it("grades all extra blocks with their own mustUse rules in en and ka", () => {
+    const enPass = gradeTask(
+      statsTask,
+      {
+        E2: "=AVERAGE(B2:B5)",
+        E3: "=MIN(B2:B5)",
+        E4: "=MAX(B2:B5)",
+        E5: "=COUNT(B2:B5)",
+      },
+      "en",
+    );
+    expect(enPass.pass).toBe(true);
+    expect(enPass.cells.map((c) => c.cell)).toEqual(["E2", "E3", "E4", "E5"]);
+
+    const kaPass = gradeTask(
+      statsTask,
+      {
+        E2: "=AVERAGE(B2:B5)",
+        E3: "=MIN(B2:B5)",
+        E4: "=MAX(B2:B5)",
+        E5: "=COUNT(B2:B5)",
+      },
+      "ka",
+    );
+    expect(kaPass.pass).toBe(true);
+
+    const wrongFn = fail(
+      gradeTask(
+        statsTask,
+        {
+          E2: "=AVERAGE(B2:B5)",
+          E3: "=MIN(B2:B5)",
+          E4: "=MAX(B2:B5)",
+          E5: "=COUNTA(A2:A5)",
+        },
+        "en",
+      ),
+    );
+    expect(wrongFn).toMatchObject({ cell: "E5", reason: "missing_function", mustUse: ["COUNT"] });
+    expect(wrongFn.messageKa).toContain("COUNT");
+  });
+
+  it("still marks a hardcoded cell as false even when other cells are empty", () => {
+    const partial = fail(gradeTask(statsTask, { E2: "=AVERAGE(1800,1500,1200,2400)" }, "en"));
+    expect(partial.cells).toEqual([
+      expect.objectContaining({ cell: "E2", pass: false, reason: "hardcoded" }),
+      expect.objectContaining({ cell: "E3", pass: false, reason: "empty" }),
+      expect.objectContaining({ cell: "E4", pass: false, reason: "empty" }),
+      expect.objectContaining({ cell: "E5", pass: false, reason: "empty" }),
+    ]);
+  });
+
+  it("supports dependent extra blocks (e.g. RANK.EQ referencing previous graded range)", () => {
+    const depTask: GradableTask = {
+      sheet: {
+        cells: [
+          ["ა", "ძველი", "ახალი", "ზრდა", "ადგილი"],
+          ["x", 100, 120, null, null],
+          ["y", 100, 150, null, null],
+        ],
+        editable: ["D2:E3"],
+      },
+      check: {
+        cells: "D2:D3",
+        solution: "=(C2-B2)/B2",
+        vary: ["B2:C3"],
+        cases: [{ B2: 100, C2: 160, B3: 100, C3: 110 }],
+        extra: [{ cells: "E2:E3", solution: "=RANK.EQ(D2,$D$2:$D$3)", mustUse: ["RANK.EQ", "RANK"] }],
+      },
+    };
+    expect(
+      gradeTask(
+        depTask,
+        {
+          D2: "=(C2-B2)/B2",
+          D3: "=(C3-B3)/B3",
+          E2: "=RANK.EQ(D2,$D$2:$D$3)",
+          E3: "=RANK.EQ(D3,$D$2:$D$3)",
+        },
+        "en",
+      ).pass,
+    ).toBe(true);
+  });
+
+  it("blocks cross-sheet references like =sol!C2 and ='sol'!C2", () => {
+    const cheat1 = fail(gradeTask(payroll, { C2: "=sol!C2" }, "en"));
+    expect(cheat1).toMatchObject({ reason: "excel_error", errorType: "REF", actual: "#REF!" });
+    const cheat2 = fail(gradeTask(payroll, { C2: "='sol'!C2" }, "en"));
+    expect(cheat2).toMatchObject({ reason: "excel_error", errorType: "REF", actual: "#REF!" });
+  });
+});

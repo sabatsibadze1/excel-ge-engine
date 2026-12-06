@@ -38,7 +38,7 @@ function graph(entry: string): { files: Set<string>; packages: Set<string> } {
 describe("excel-ge-engine/pure", () => {
   it("never loads HyperFormula", () => {
     const { files, packages } = graph(path.join(src, "pure.ts"));
-    const relative = [...files].map((f) => path.relative(src, f)).sort();
+    const relative = [...files].map((f) => path.relative(src, f).replaceAll("\\", "/")).sort();
     expect([...packages]).toEqual(["zod"]);
     for (const banned of ["engine/hyperformula.ts", "engine/workbook.ts", "engine/grading.ts", "engine/format.ts", "engine/excel-functions.ts", "engine/sheet-data.ts", "worker/host.ts"]) {
       expect(relative).not.toContain(banned);

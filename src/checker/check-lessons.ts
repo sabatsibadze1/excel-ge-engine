@@ -22,11 +22,14 @@ import {
 } from "../engine/grading";
 import { hfAddressOf, isValidFormula, supportedFunctionNames, toCellValue } from "../engine/hyperformula";
 import {
+  checkBlocks,
+  gradedCellsOf,
   isDateCell,
   parseFactsJson,
   parseLessonJson,
   tasksOf,
   type Case,
+  type CheckBlock,
   type Fact,
   type GradableTask,
   type LessonFile,
@@ -176,6 +179,9 @@ function lintFormula(formula: string, where: string, task: GradableTask): CheckI
     if (token.type === "number" && /e/i.test(token.text)) {
       issues.push(error(`${where}: write ${token.text} as a plain number (no 1E+3-style numbers)`));
     }
+    if (token.type === "sheet") {
+      issues.push(error(`${where}: sheet-qualified references (e.g. Sheet1!A1) are not supported`));
+    }
   }
   if (!isValidFormula(formula, "en")) {
     if (issues.length > 0) return issues;
@@ -225,6 +231,13 @@ function references(formula: string): string[] {
 /** References in the filled solution that point to empty cells (usually a missing $). */
 function emptyReferences(task: GradableTask, formulas: Record<string, string>, at: (s: string) => string): CheckIssue[] {
   const graded = new Set(Object.keys(formulas));
+  const solutionPathByCell = new Map<string, string>();
+  checkBlocks(task.check).forEach((block, bIdx) => {
+    const solPath = bIdx === 0 ? "check.solution" : `check.extra[${bIdx - 1}].solution`;
+    for (const cell of expandRange(block.cells)) {
+      if (!solutionPathByCell.has(cell)) solutionPathByCell.set(cell, solPath);
+    }
+  });
   const isEmpty = (cell: string) => {
     if (graded.has(cell)) return false;
     const value = lessonValue(task, cell);
@@ -233,12 +246,13 @@ function emptyReferences(task: GradableTask, formulas: Record<string, string>, a
   const reported = new Set<string>();
   const issues: CheckIssue[] = [];
   for (const [gradedCell, formula] of Object.entries(formulas)) {
+    const solPath = solutionPathByCell.get(gradedCell) ?? "check.solution";
     for (const ref of references(formula)) {
       const plain = ref.replaceAll("$", "");
       if (reported.has(plain) || !expandRange(plain).every(isEmpty)) continue;
       reported.add(plain);
       issues.push(
-        error(`${at("check.solution")} filled into ${gradedCell} (${formula}) refers to ${ref}, which is empty; often a missing $ (e.g. $E$1)`),
+        error(`${at(solPath)} filled into ${gradedCell} (${formula}) refers to ${ref}, which is empty; often a missing $ (e.g. $E$1)`),
       );
     }
   }
@@ -270,10 +284,32 @@ function unvariedInputs(task: GradableTask, formulas: Record<string, string>, at
 
 function checkStructure(task: GradableTask, at: (s: string) => string): CheckIssue[] {
   const issues: CheckIssue[] = [];
-  const graded = new Set(expandRange(task.check.cells));
+  const blocks = checkBlocks(task.check);
+  const graded = new Set<string>();
+  const blockPathByCell = new Map<string, string>();
+  blocks.forEach((block, bIdx) => {
+    const blockPath = bIdx === 0 ? "check.cells" : `check.extra[${bIdx - 1}].cells`;
+    for (const cell of expandRange(block.cells)) {
+      if (graded.has(cell)) issues.push(error(`${at(blockPath)}: ${cell} is graded more than once`));
+      graded.add(cell);
+      if (!blockPathByCell.has(cell)) blockPathByCell.set(cell, blockPath);
+    }
+  });
   const editable = editableCellSet(task.sheet);
   for (const cell of graded) {
-    if (!editable.has(cell)) issues.push(error(`${at("check.cells")}: ${cell} is graded but not editable (add it to sheet.editable)`));
+    if (!editable.has(cell)) {
+      const blockPath = blockPathByCell.get(cell) ?? "check.cells";
+      issues.push(error(`${at(blockPath)}: ${cell} is graded but not editable (add it to sheet.editable)`));
+    }
+  }
+  for (const cell of editable) {
+    if (!graded.has(cell)) {
+      issues.push(
+        error(
+          `${at("sheet.editable")}: ${cell} is editable but not graded (add it to check.cells or check.extra, or remove it from sheet.editable)`,
+        ),
+      );
+    }
   }
   for (const cell of expandRanges(task.check.vary)) {
     const value = lessonValue(task, cell);
@@ -297,42 +333,52 @@ function checkStructure(task: GradableTask, at: (s: string) => string): CheckIss
 }
 
 function checkMustUse(task: GradableTask, at: (s: string) => string): CheckIssue[] {
-  const mustUse = task.check.mustUse ?? [];
-  if (mustUse.length === 0) return [];
   const issues: CheckIssue[] = [];
   const supported = supportedFunctionNames();
-  for (const name of mustUse.flat()) {
-    if (!supported.has(name.toUpperCase())) issues.push(error(`${at("check.mustUse")}: "${name}" is not a function our engine knows`));
-  }
-  const used = new Set(functionNames(task.check.solution, "en"));
-  const satisfied = mustUse.some((alt) => (Array.isArray(alt) ? alt : [alt]).every((n) => used.has(n.toUpperCase())));
-  if (!satisfied) issues.push(error(`${at("check.mustUse")}: the solution satisfies none of the alternatives`));
+  checkBlocks(task.check).forEach((block, bIdx) => {
+    const mustUse = block.mustUse ?? [];
+    if (mustUse.length === 0) return;
+    const mustUsePath = bIdx === 0 ? "check.mustUse" : `check.extra[${bIdx - 1}].mustUse`;
+    for (const name of mustUse.flat()) {
+      if (!supported.has(name.toUpperCase())) issues.push(error(`${at(mustUsePath)}: "${name}" is not a function our engine knows`));
+    }
+    const used = new Set(functionNames(block.solution, "en"));
+    const satisfied = mustUse.some((alt) => (Array.isArray(alt) ? alt : [alt]).every((n) => used.has(n.toUpperCase())));
+    if (!satisfied) issues.push(error(`${at(mustUsePath)}: the solution satisfies none of the alternatives`));
+  });
   return issues;
 }
 
 /** Content-design rules from SCHEMA.md 5–6 and 8 that are advice, not hard errors. */
 function checkDesign(task: GradableTask, base: readonly CellValue[], at: (s: string) => string): CheckIssue[] {
   const issues: CheckIssue[] = [];
-  const used = functionNames(task.check.solution, "en");
+  const blocks = checkBlocks(task.check);
+  const allUsed = blocks.flatMap((b) => functionNames(b.solution, "en"));
   const noCases = !(task.check.cases ?? []).length;
-  if (typeof task.check.compareDecimals === "number" && used.includes("ROUND")) {
-    issues.push(warning(`${at("check.compareDecimals")} is set on a task whose solution uses ROUND: rounding would no longer be checked`));
-  }
-  if (noCases && used.some((f) => f === "IF" || f === "IFS")) {
+
+  blocks.forEach((block, bIdx) => {
+    const used = functionNames(block.solution, "en");
+    const prefix = bIdx === 0 ? "check" : `check.extra[${bIdx - 1}]`;
+    if (typeof block.compareDecimals === "number" && used.includes("ROUND")) {
+      issues.push(warning(`${at(`${prefix}.compareDecimals`)} is set on a task whose solution uses ROUND: rounding would no longer be checked`));
+    }
+    if (used.some((f) => f === "PROPER" || f === "UPPER")) {
+      const georgianData = task.sheet.cells.flat().some((v) => typeof v === "string" && !v.startsWith("=") && GEORGIAN_RE.test(v));
+      const mtavruli = base.some((v) => typeof v === "string" && MTAVRULI_RE.test(v));
+      if (georgianData || mtavruli) {
+        issues.push(warning(`${at(`${prefix}.solution`)}: PROPER/UPPER turn Georgian letters into Mtavruli; use them only on Latin-script text (SCHEMA.md rule 8)`));
+      }
+    }
+  });
+
+  if (noCases && allUsed.some((f) => f === "IF" || f === "IFS")) {
     issues.push(warning(`${at("check.cases")}: IF/IFS tasks need cases at the boundary and just below it (SCHEMA.md rule 5)`));
   }
-  if (noCases && used.some((f) => f === "IFERROR" || f === "IFNA")) {
+  if (noCases && allUsed.some((f) => f === "IFERROR" || f === "IFNA")) {
     issues.push(warning(`${at("check.cases")}: IFERROR tasks need a case that produces the error (SCHEMA.md rule 5)`));
   }
-  if (noCases && used.some((f) => LOOKUP_FUNCTIONS.includes(f))) {
+  if (noCases && allUsed.some((f) => LOOKUP_FUNCTIONS.includes(f))) {
     issues.push(warning(`${at("check.cases")}: lookup tasks need cases that put other existing keys into the key cell (SCHEMA.md rule 6)`));
-  }
-  if (used.some((f) => f === "PROPER" || f === "UPPER")) {
-    const georgianData = task.sheet.cells.flat().some((v) => typeof v === "string" && !v.startsWith("=") && GEORGIAN_RE.test(v));
-    const mtavruli = base.some((v) => typeof v === "string" && MTAVRULI_RE.test(v));
-    if (georgianData || mtavruli) {
-      issues.push(warning(`${at("check.solution")}: PROPER/UPPER turn Georgian letters into Mtavruli; use them only on Latin-script text (SCHEMA.md rule 8)`));
-    }
   }
   if (base.some((v) => typeof v === "string" && /\d[.,]\d/.test(v))) {
     issues.push(warning(`${at("check.solution")}: the answer is text built from a decimal number; Excel's separator may differ (SCHEMA.md rule 8)`));
@@ -347,17 +393,31 @@ function checkSolutionValues(
   grading: GradeOptions,
 ): { issues: CheckIssue[]; base: CellValue[] | null } {
   const issues: CheckIssue[] = [];
-  const graded = expandRange(task.check.cells);
-  const same = (a: CellValue, b: CellValue) =>
-    valuesMatch(a, b, task.check.tolerance ?? DEFAULT_TOLERANCE, task.check.compareDecimals);
+  const blocks = checkBlocks(task.check);
+  const graded: string[] = [];
+  const blockByCell: CheckBlock[] = [];
+  const solPathByCell: string[] = [];
+  blocks.forEach((block, bIdx) => {
+    const solPath = bIdx === 0 ? "check.solution" : `check.extra[${bIdx - 1}].solution`;
+    for (const cell of expandRange(block.cells)) {
+      if (graded.includes(cell)) continue;
+      graded.push(cell);
+      blockByCell.push(block);
+      solPathByCell.push(solPath);
+    }
+  });
+  const same = (i: number, a: CellValue, b: CellValue) => {
+    const block = blockByCell[i]!;
+    return valuesMatch(a, b, block.tolerance ?? DEFAULT_TOLERANCE, block.compareDecimals);
+  };
   const hf = buildSolutionEngine(task, "en");
   const read = () => graded.map((cell) => toCellValue(hf.getCellValue(hfAddressOf(cell))));
-  const changedFromBase = (values: CellValue[], base: CellValue[]) => values.some((v, i) => !same(base[i] ?? null, v));
+  const changedFromBase = (values: CellValue[], base: CellValue[]) => values.some((v, i) => !same(i, base[i] ?? null, v));
   try {
     const base = read();
     base.forEach((value, i) => {
       if (isCellError(value)) {
-        issues.push(error(`${at("check.solution")} gives ${value.code} in ${graded[i]} on the lesson data${value.detail ? ` (${value.detail})` : ""}`));
+        issues.push(error(`${at(solPathByCell[i]!)} gives ${value.code} in ${graded[i]} on the lesson data${value.detail ? ` (${value.detail})` : ""}`));
       }
     });
     for (const { cell, formula } of dataFormulas(task)) {
@@ -396,8 +456,8 @@ function checkSolutionValues(
       values.forEach((value, i) => {
         const cell = graded[i]!;
         if (isCellError(value)) {
-          issues.push(error(`${at("check.solution")} gives ${value.code} in ${cell} in ${label} (${showInputs(inputs)})`));
-        } else if (!same(base[i] ?? null, value)) {
+          issues.push(error(`${at(solPathByCell[i]!)} gives ${value.code} in ${cell} in ${label} (${showInputs(inputs)})`));
+        } else if (!same(i, base[i] ?? null, value)) {
           everChanged.add(cell);
         }
       });
@@ -434,14 +494,23 @@ function checkSelfGrading(task: GradableTask, base: readonly CellValue[], at: (s
 
   // Anti-hardcode self-test: the solution's own values typed in as constants must fail.
   const constants: Record<string, string> = {};
-  expandRange(task.check.cells).forEach((cell, i) => {
+  gradedCellsOf(task.check).forEach((cell, i) => {
     const constant = constantFormula(base[i] ?? null);
     if (constant !== null) constants[cell] = constant;
   });
   if (Object.keys(constants).length === 0) return issues;
   // With vary or cases, test them alone (mustUse would hide a weak swap test).
   const protectedByData = task.check.vary.length > 0 || (task.check.cases ?? []).length > 0;
-  const probe = protectedByData ? { ...task, check: { ...task.check, mustUse: [] } } : task;
+  const probe = protectedByData
+    ? {
+        ...task,
+        check: {
+          ...task.check,
+          mustUse: [],
+          extra: task.check.extra?.map((b) => ({ ...b, mustUse: [] })),
+        },
+      }
+    : task;
   if (gradeTask(probe, constants, "en", grading).pass) {
     const example = Object.entries(constants).slice(0, 2).map(([cell, f]) => `${cell}: ${f}`).join(", ");
     issues.push(
@@ -456,16 +525,26 @@ function checkSelfGrading(task: GradableTask, base: readonly CellValue[], at: (s
 /** Each `mustFail` formula (a typical wrong answer) must fail grading. */
 function checkMustFail(task: GradableTask, at: (s: string) => string, grading: GradeOptions): CheckIssue[] {
   const issues: CheckIssue[] = [];
-  (task.check.mustFail ?? []).forEach((formula, i) => {
-    const where = at(`check.mustFail[${i}]`);
-    if (!isValidFormula(formula, "en")) {
-      issues.push(error(`${where}: ${formula} is not a valid English-format formula, so it tests nothing`));
-      return;
-    }
-    const wrong = solutionFormulas({ ...task, check: { ...task.check, solution: formula } });
-    if (gradeTask(task, wrong, "en", grading).pass) {
-      issues.push(error(`${where}: the wrong answer ${formula} passes grading; add vary cells, cases or mustUse that reject it`));
-    }
+  checkBlocks(task.check).forEach((block, bIdx) => {
+    const prefix = bIdx === 0 ? "check.mustFail" : `check.extra[${bIdx - 1}].mustFail`;
+    (block.mustFail ?? []).forEach((formula, i) => {
+      const where = at(`${prefix}[${i}]`);
+      if (!isValidFormula(formula, "en")) {
+        issues.push(error(`${where}: ${formula} is not a valid English-format formula, so it tests nothing`));
+        return;
+      }
+      const patchedCheck =
+        bIdx === 0
+          ? { ...task.check, solution: formula }
+          : {
+              ...task.check,
+              extra: task.check.extra?.map((b, idx) => (idx === bIdx - 1 ? { ...b, solution: formula } : b)),
+            };
+      const wrong = solutionFormulas({ ...task, check: patchedCheck });
+      if (gradeTask(task, wrong, "en", grading).pass) {
+        issues.push(error(`${where}: the wrong answer ${formula} passes grading; add vary cells, cases or mustUse that reject it`));
+      }
+    });
   });
   return issues;
 }
@@ -476,9 +555,14 @@ function checkTask(task: GradableTask, prefix: string, options: CheckOptions): C
   const issues = [...checkStructure(task, at)];
   for (const { cell, formula } of dataFormulas(task)) issues.push(...lintFormula(formula, `${at("sheet.cells")} ${cell}`, task));
 
-  const solutionLint = lintFormula(task.check.solution, at("check.solution"), task);
+  const solutionLint = checkBlocks(task.check).flatMap((block, bIdx) =>
+    lintFormula(block.solution, at(bIdx === 0 ? "check.solution" : `check.extra[${bIdx - 1}].solution`), task),
+  );
   issues.push(...solutionLint, ...checkMustUse(task, at));
-  if (hasErrors(solutionLint)) return issues;
+  if (hasErrors(solutionLint) || hasErrors(issues)) {
+    // Only skip value checks when a solution itself failed linting or blocks overlap.
+    if (hasErrors(solutionLint)) return issues;
+  }
 
   const filled = solutionFormulas(task);
   issues.push(...emptyReferences(task, filled, at), ...unvariedInputs(task, filled, at));

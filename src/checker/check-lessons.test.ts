@@ -90,6 +90,47 @@ describe("checkLessons: structure", () => {
     expect(all).toContain("C2 is also a graded cell");
   });
 
+  it("errors when editable cells are not graded or blocks overlap", () => {
+    const ungraded = check([lesson({ sheet: { ...baseLesson.sheet, editable: ["C2:C3"] } })]);
+    expect(messages(ungraded).join("\n")).toContain("C3 is editable but not graded");
+
+    const overlap = check([
+      lesson({
+        check: {
+          ...baseLesson.check,
+          extra: [{ cells: "C2", solution: "=B2*0.8" }],
+        },
+      }),
+    ]);
+    expect(messages(overlap).join("\n")).toContain("C2 is graded more than once");
+  });
+
+  it("validates check.extra blocks and catches extra mustFail or sheet references", () => {
+    const goodMulti = check([
+      lesson({
+        sheet: {
+          cells: [
+            ["სახელი", "ხელფასი", "მინ", "მაქს"],
+            ["გიორგი", 2500, null, null],
+            ["ნინო", 1500, null, null],
+          ],
+          editable: ["C2:D2"],
+        },
+        check: {
+          cells: "C2",
+          solution: "=MIN(B2:B3)",
+          vary: ["B2:B3"],
+          mustUse: ["MIN"],
+          extra: [{ cells: "D2", solution: "=MAX(B2:B3)", mustUse: ["MAX"], mustFail: ["=MIN(B2:B3)"] }],
+        },
+      }),
+    ]);
+    expect(messages(goodMulti)).toEqual([]);
+
+    const badSheetRef = check([lesson({ check: { solution: "=sol!C2" } })]);
+    expect(messages(badSheetRef).join("\n")).toContain("sheet-qualified references");
+  });
+
   it("rejects cases that touch graded cells", () => {
     expect(messages(check([lesson({ check: { cases: [{ C2: 5 }] } })])).join()).toContain("cases may only change lesson data");
   });

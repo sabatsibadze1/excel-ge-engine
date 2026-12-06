@@ -35,9 +35,18 @@ import {
   toCellValue,
 } from "./hyperformula";
 import { createRng, perturbDateSerial, perturbNumber } from "./random";
-import { isDateCell, type Case, type GradableTask, type MustUseAlternative, type SheetCell } from "./schema";
+import {
+  checkBlocks,
+  gradedCellsOf,
+  isDateCell,
+  type Case,
+  type CheckBlock,
+  type GradableTask,
+  type MustUseAlternative,
+  type SheetCell,
+} from "./schema";
 import { buildSheetData, editableCellSet, learnerInputToRaw, lessonValueToRaw, sheetSize } from "./sheet-data";
-import { functionNames } from "./tokenizer";
+import { functionNames, tokenizeFormula } from "./tokenizer";
 import { isCellError, type CellValue, type ExcelErrorType, type FormatMode } from "./types";
 
 /** Relative tolerance for numbers (SCHEMA.md): |a-b| <= tolerance × max(1, |a|, |b|). */
@@ -181,27 +190,30 @@ export function swapTrialInputs(task: GradableTask, options: GradeOptions = {}):
 }
 
 function gridSize(task: GradableTask) {
+  const blockCells = checkBlocks(task.check).map((b) => b.cells);
   const caseCells = (task.check.cases ?? []).flatMap((c) => Object.keys(c));
-  return sheetSize(task.sheet, [task.check.cells, ...task.check.vary, ...caseCells]);
+  return sheetSize(task.sheet, [...blockCells, ...task.check.vary, ...caseCells]);
 }
 
-/** Writes the solution into the graded range of one sheet, filled like Ctrl+D. */
+/** Writes every block's solution into its graded range of one sheet, filled like Ctrl+D. */
 function fillSolution(hf: HyperFormula, sheet: number, task: GradableTask, mode: FormatMode): void {
-  const range = parseRange(task.check.cells);
-  const topLeft = hfAddress(range.start, sheet);
-  hf.setCellContents(topLeft, convertFormula(task.check.solution, "en", mode));
-  if (range.start.row !== range.end.row || range.start.col !== range.end.col) {
-    const source = hfRange({ start: range.start, end: range.start }, sheet);
-    hf.setCellContents(topLeft, hf.getFillRangeData(source, hfRange(range, sheet)));
+  for (const block of checkBlocks(task.check)) {
+    const range = parseRange(block.cells);
+    const topLeft = hfAddress(range.start, sheet);
+    hf.setCellContents(topLeft, convertFormula(block.solution, "en", mode));
+    if (range.start.row !== range.end.row || range.start.col !== range.end.col) {
+      const source = hfRange({ start: range.start, end: range.start }, sheet);
+      hf.setCellContents(topLeft, hf.getFillRangeData(source, hfRange(range, sheet)));
+    }
   }
 }
 
 /**
- * A one-sheet engine with the lesson data and the solution filled across `check.cells`
+ * A one-sheet engine with the lesson data and the solution filled across all graded cells
  * (English format unless `mode` says otherwise). The caller must `destroy()` it.
  */
 export function buildSolutionEngine(task: GradableTask, mode: FormatMode = "en"): HyperFormula {
-  const graded = new Set(expandRange(task.check.cells));
+  const graded = new Set(gradedCellsOf(task.check));
   const data = buildSheetData(task.sheet, mode, gridSize(task), (cell) => (graded.has(cell) ? null : undefined));
   const hf = createEngine(data, mode, { todayIso: task.sheet.today });
   fillSolution(hf, 0, task, mode);
@@ -213,7 +225,7 @@ export function solutionFormulas(task: GradableTask): Record<string, string> {
   const hf = buildSolutionEngine(task);
   try {
     return Object.fromEntries(
-      expandRange(task.check.cells).map((cell) => [cell, hf.getCellFormula(hfAddressOf(cell)) ?? ""]),
+      gradedCellsOf(task.check).map((cell) => [cell, hf.getCellFormula(hfAddressOf(cell)) ?? ""]),
     );
   } finally {
     hf.destroy();
@@ -277,9 +289,17 @@ export function gradeTask(
   options: GradeOptions = {},
 ): GradeResult {
   const { check } = task;
-  const matches = (expected: CellValue, actual: CellValue) =>
-    valuesMatch(expected, actual, check.tolerance ?? DEFAULT_TOLERANCE, check.compareDecimals);
-  const gradedCells = expandRange(check.cells);
+  const blocks = checkBlocks(check);
+  const blockByCell = new Map<string, CheckBlock>();
+  const gradedCells: string[] = [];
+  for (const block of blocks) {
+    for (const cell of expandRange(block.cells)) {
+      if (!blockByCell.has(cell)) {
+        blockByCell.set(cell, block);
+        gradedCells.push(cell);
+      }
+    }
+  }
   const graded = new Set(gradedCells);
   const editable = editableCellSet(task.sheet);
   const inputs = normalizeInputs(task, learnerInputs);
@@ -312,52 +332,91 @@ export function gradeTask(
       if (!formula.startsWith("=")) {
         return { cell, pass: false, reason: "not_formula", actual: shownAt(hf, lrn, cell, mode) };
       }
-      if (!satisfiesMustUse(formula, check.mustUse, mode)) return { cell, pass: false, reason: "missing_function" };
+      // Close cross-sheet loophole (e.g. =sol!B8 reading the hidden solution sheet).
+      if (tokenizeFormula(formula, mode).some((t) => t.type === "sheet")) {
+        return {
+          cell,
+          pass: false,
+          reason: "excel_error",
+          errorType: "REF",
+          expected: shownAt(hf, sol, cell, mode),
+          actual: "#REF!",
+        };
+      }
+      const block = blockByCell.get(cell)!;
+      if (!satisfiesMustUse(formula, block.mustUse, mode)) return { cell, pass: false, reason: "missing_function" };
       const actual = valueAt(hf, lrn, cell);
       const expected = valueAt(hf, sol, cell);
-      if (matches(expected, actual)) return { cell, pass: true };
+      if (valuesMatch(expected, actual, block.tolerance ?? DEFAULT_TOLERANCE, block.compareDecimals)) {
+        return { cell, pass: true };
+      }
       const shown = { expected: shownAt(hf, sol, cell, mode), actual: shownAt(hf, lrn, cell, mode) };
       return isCellError(actual)
         ? { cell, pass: false, reason: "excel_error", errorType: actual.type, ...shown }
         : { cell, pass: false, reason: "wrong_value", ...shown };
     });
-    const baseFailure = baseChecks.find((c) => !c.pass);
-    if (baseFailure) return failure(baseFailure, baseChecks, { task, hf, lrn, mode });
 
-    // Rule 4: swap trials, then the extra `cases` datasets, each on top of the lesson data.
-    const datasets: { inputs: Case; trial?: number; caseIndex?: number }[] = [
-      ...swapTrialInputs(task, options).map((trialInputs, i) => ({ inputs: trialInputs, trial: i + 1 })),
-      ...(check.cases ?? []).map((caseInputs, i) => ({ inputs: caseInputs, caseIndex: i + 1 })),
-    ];
+    // Rule 4: swap trials, then the extra `cases` datasets, on all cells that passed baseChecks
+    // (so a hardcoded formula in E2 is still marked false even if E3 is empty).
+    const passingBaseCells = baseChecks.filter((c) => c.pass).map((c) => c.cell);
     const failures = new Map<string, CellCheck & { inputs: Case }>();
-    const touched = new Set<string>();
-    for (const dataset of datasets) {
-      applyValues(hf, [sol, lrn], { ...baseValues(task, touched), ...dataset.inputs }, mode);
-      for (const cell of Object.keys(dataset.inputs)) touched.add(cell);
-      for (const cell of gradedCells) {
-        if (failures.has(cell)) continue;
-        const actual = valueAt(hf, lrn, cell);
-        if (matches(valueAt(hf, sol, cell), actual)) continue;
-        failures.set(cell, {
-          cell,
-          pass: false,
-          reason: "hardcoded",
-          trial: dataset.trial,
-          caseIndex: dataset.caseIndex,
-          expected: shownAt(hf, sol, cell, mode),
-          actual: shownAt(hf, lrn, cell, mode),
-          errorType: isCellError(actual) ? actual.type : undefined,
-          inputs: dataset.inputs,
-        });
+    if (passingBaseCells.length > 0) {
+      const datasets: { inputs: Case; trial?: number; caseIndex?: number }[] = [
+        ...swapTrialInputs(task, options).map((trialInputs, i) => ({ inputs: trialInputs, trial: i + 1 })),
+        ...(check.cases ?? []).map((caseInputs, i) => ({ inputs: caseInputs, caseIndex: i + 1 })),
+      ];
+      const touched = new Set<string>();
+      for (const dataset of datasets) {
+        applyValues(hf, [sol, lrn], { ...baseValues(task, touched), ...dataset.inputs }, mode);
+        for (const cell of Object.keys(dataset.inputs)) touched.add(cell);
+        for (const cell of passingBaseCells) {
+          if (failures.has(cell)) continue;
+          const block = blockByCell.get(cell)!;
+          const actual = valueAt(hf, lrn, cell);
+          if (
+            valuesMatch(
+              valueAt(hf, sol, cell),
+              actual,
+              block.tolerance ?? DEFAULT_TOLERANCE,
+              block.compareDecimals,
+            )
+          ) {
+            continue;
+          }
+          failures.set(cell, {
+            cell,
+            pass: false,
+            reason: "hardcoded",
+            trial: dataset.trial,
+            caseIndex: dataset.caseIndex,
+            expected: shownAt(hf, sol, cell, mode),
+            actual: shownAt(hf, lrn, cell, mode),
+            errorType: isCellError(actual) ? actual.type : undefined,
+            inputs: dataset.inputs,
+          });
+        }
+      }
+      if (touched.size > 0) {
+        applyValues(hf, [sol, lrn], baseValues(task, touched), mode);
       }
     }
-    const cells = gradedCells.map((cell): CellCheck => failures.get(cell) ?? { cell, pass: true });
-    const firstFailure = gradedCells.map((cell) => failures.get(cell)).find((f) => f !== undefined);
-    if (firstFailure) return failure(firstFailure, cells, { task, hf, lrn, mode, trialInputs: firstFailure.inputs });
+
+    const finalChecks = baseChecks.map((c): CellCheck => failures.get(c.cell) ?? c);
+    const firstFailure = finalChecks.find((c) => !c.pass);
+    if (firstFailure) {
+      return failure(firstFailure, finalChecks, {
+        task,
+        block: blockByCell.get(firstFailure.cell)!,
+        hf,
+        lrn,
+        mode,
+        trialInputs: failures.get(firstFailure.cell)?.inputs,
+      });
+    }
     return {
       pass: true,
       messageKa: "სწორია! ფორმულა სხვა მონაცემებზეც სწორად მუშაობს.",
-      cells: cells.map(publicGrade),
+      cells: finalChecks.map(publicGrade),
     };
   } finally {
     hf.destroy();
@@ -376,6 +435,7 @@ function publicGrade(check: CellCheck): CellGrade {
 
 interface FailureContext {
   readonly task: GradableTask;
+  readonly block: CheckBlock;
   readonly hf: HyperFormula;
   readonly lrn: number;
   readonly mode: FormatMode;
@@ -391,7 +451,7 @@ function failure(check: CellCheck, all: CellCheck[], ctx: FailureContext): Grade
     expected: check.expected,
     actual: check.actual,
     errorType: check.errorType,
-    mustUse: reason === "missing_function" ? ctx.task.check.mustUse : undefined,
+    mustUse: reason === "missing_function" ? ctx.block.mustUse : undefined,
     trial: check.trial,
     caseIndex: check.caseIndex,
     trialInputs: reason === "hardcoded" ? ctx.trialInputs : undefined,
@@ -410,10 +470,10 @@ function failureMessageKa(check: CellCheck, ctx: FailureContext): string {
         ? `${cell}: ეს მნიშვნელობა სხვა უჯრის ფორმულამ ავტომატურად გადმოიტანა. ამ დავალებაში თითოეულ უჯრაში საკუთარი ფორმულა ჩაწერეთ (მაგ. Ctrl+D-ით).`
         : `${cell}: ჩაწერეთ ფორმულა და არა მზა რიცხვი. ფორმულა იწყება „=“ ნიშნით.`;
     case "missing_function":
-      return `${cell}: ამ დავალებაში გამოიყენეთ ${describeMustUseKa(ctx.task.check.mustUse ?? [])}.`;
+      return `${cell}: ამ დავალებაში გამოიყენეთ ${describeMustUseKa(ctx.block.mustUse ?? [])}.`;
     case "excel_error": {
       const value = valueAt(ctx.hf, ctx.lrn, cell);
-      const detail = isCellError(value) ? value.detail : "";
+      const detail = isCellError(value) && value.type === check.errorType ? value.detail : "";
       const { code, messageKa } = explainError(check.errorType!, detail, ctx.mode);
       return `${cell}: შეცდომა ${code}. ${messageKa}`;
     }
